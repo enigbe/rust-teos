@@ -1987,3 +1987,106 @@ async fn removing_saved_settings_does_not_cancel_an_in_flight_delivery() {
     );
     mock.assert_async().await;
 }
+
+#[tokio::test]
+async fn discarding_one_towers_unsaved_receipt_withholds_ack_until_evidence_is_saved() {
+    use ldk_watchtower_client::CleanupOutcome;
+    let mut first = Server::new_async().await;
+    let mut second = Server::new_async().await;
+    let mut f = Fixture::new(&[&first.url(), &second.url()]);
+    f.adapter.queue_justice_transactions(
+        CHANNEL,
+        Ok(vec![common::justice(vec![common::to_local(144, 0)])]),
+    );
+    let now = Instant::now();
+    let (attempts, _) = f.attempts(now);
+    assert_eq!(attempts.len(), 2);
+    let job = f.job();
+    let a = first
+        .mock("POST", "/add_appointment")
+        .with_status(200)
+        .with_body(f.body(&job, 0))
+        .expect(1)
+        .create_async()
+        .await;
+    let b = second
+        .mock("POST", "/add_appointment")
+        .with_status(200)
+        .with_body(f.body(&job, 1))
+        .expect(1)
+        .create_async()
+        .await;
+    let db = rusqlite::Connection::open(f.dir.path().join("client.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON appointment_receipts BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+    for attempt in attempts {
+        f.worker.finish(attempt.send().await, now).unwrap();
+    }
+    assert_eq!(f.worker.unsaved_receipts().count(), 2);
+    assert!(completed(&f.adapter).is_empty());
+    let (_, other_key) = cryptography::get_random_keypair();
+    assert!(!f.worker.discard_unsaved_receipt(
+        teos_common::UserId(other_key),
+        CHANNEL,
+        job.commitment_txid()
+    ));
+    assert!(!f.worker.discard_unsaved_receipt(
+        f.towers[0].0,
+        CHANNEL,
+        lightning::bitcoin::Txid::from_byte_array([9; 32])
+    ));
+    let archived = f
+        .worker
+        .unsaved_receipts()
+        .find(|receipt| receipt.tower_id() == f.towers[0].0)
+        .unwrap()
+        .clone();
+    assert!(f
+        .worker
+        .discard_unsaved_receipt(f.towers[0].0, CHANNEL, job.commitment_txid()));
+    assert!(!f
+        .worker
+        .discard_unsaved_receipt(f.towers[0].0, CHANNEL, job.commitment_txid()));
+    assert_eq!(f.worker.unsaved_receipts().count(), 1);
+    assert_eq!(
+        f.worker.unsaved_receipts().next().unwrap().tower_id(),
+        f.towers[1].0
+    );
+    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    assert!(f.attempts(now + Duration::from_secs(1)).0.is_empty());
+    assert_eq!(f.worker.unsaved_receipts().count(), 0);
+    assert!(completed(&f.adapter).is_empty());
+    assert_eq!(f.job(), job);
+    assert!(f
+        .worker
+        .store()
+        .appointment_receipt(f.towers[0].0, CHANNEL, job.commitment_txid())
+        .unwrap()
+        .is_none());
+    assert!(f
+        .worker
+        .store()
+        .appointment_receipt(f.towers[1].0, CHANNEL, job.commitment_txid())
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        f.worker
+            .cleanup_completed_appointment(CHANNEL, job.commitment_txid())
+            .unwrap(),
+        CleanupOutcome::Retained
+    );
+    assert!(f.attempts(now + Duration::from_secs(1000)).0.is_empty());
+    assert!(completed(&f.adapter).is_empty());
+    // Discarding the coordinator's copy does not invalidate an archived copy.
+    // Explicitly saving it can recover delivery without another network request.
+    f.worker
+        .store_mut()
+        .save_appointment_receipt(&archived)
+        .unwrap();
+    assert!(f.attempts(now + Duration::from_secs(1000)).0.is_empty());
+    assert_eq!(
+        completed(&f.adapter),
+        vec![(CHANNEL, job.commitment_txid())]
+    );
+    a.assert_async().await;
+    b.assert_async().await;
+}

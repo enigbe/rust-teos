@@ -950,3 +950,223 @@ async fn default_network_policy_keeps_retrying_beyond_three_seconds() {
     }
     mock.assert_async().await;
 }
+
+#[tokio::test]
+async fn discarding_unsaved_receipts_cancels_save_schedules_without_resending_or_changing_storage()
+{
+    for mode in 0..3 {
+        let mut server = Server::new_async().await;
+        let mut f = Fixture::new();
+        let policy = RetryPolicy::new(
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            (mode == 2).then_some(Duration::from_secs(10)),
+        )
+        .unwrap();
+        let mut coordinator = f.coordinator_with_policy(&server.url(), policy);
+        let mock = server
+            .mock("POST", "/add_appointment")
+            .with_status(200)
+            .with_body(f.body(&f.job))
+            .expect(2)
+            .create_async()
+            .await;
+        let db = Connection::open(f.dir.path().join("client.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON appointment_receipts BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+        let now = Instant::now();
+        let completion = f.attempt(&mut coordinator, now).send().await;
+        coordinator.finish(&mut f.store, completion, now).unwrap();
+        if mode != 0 {
+            for offset in [1, 3] {
+                assert!(coordinator
+                    .poll(&mut f.store, now + Duration::from_secs(offset))
+                    .unwrap()
+                    .attempts()
+                    .is_empty());
+            }
+        }
+        assert_eq!(coordinator.unsaved_receipts().count(), 1);
+        let deadline = coordinator.next_retry_at();
+        assert_eq!(deadline.is_some(), mode != 1);
+        assert!(!coordinator.discard_unsaved_receipt(ChannelId([9; 32]), f.job.commitment_txid()));
+        assert_eq!(coordinator.next_retry_at(), deadline);
+        assert_eq!(coordinator.unsaved_receipts().count(), 1);
+        let before = std::fs::read(f.dir.path().join("client.sqlite")).unwrap();
+        assert!(coordinator.discard_unsaved_receipt(f.job.channel_id(), f.job.commitment_txid()));
+        assert!(!coordinator.discard_unsaved_receipt(f.job.channel_id(), f.job.commitment_txid()));
+        assert_eq!(coordinator.unsaved_receipts().count(), 0);
+        assert_eq!(coordinator.next_retry_at(), None);
+        assert_eq!(
+            std::fs::read(f.dir.path().join("client.sqlite")).unwrap(),
+            before
+        );
+        db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+        let later = now + Duration::from_secs(1000);
+        let (_, attempts, events) = coordinator.poll(&mut f.store, later).unwrap().into_parts();
+        assert!(attempts.is_empty());
+        assert!(events.is_empty());
+        assert_eq!(
+            f.store
+                .pending_appointment(f.job.channel_id(), f.job.commitment_txid())
+                .unwrap(),
+            Some(f.job.clone())
+        );
+        assert!(f
+            .store
+            .appointment_receipt(f.tower_id, f.job.channel_id(), f.job.commitment_txid())
+            .unwrap()
+            .is_none());
+        assert!(coordinator.retry_job(f.job.channel_id(), f.job.commitment_txid(), later));
+        let attempt = f.attempt(&mut coordinator, later);
+        assert_eq!(attempt.job(), &f.job);
+        let completion = attempt.send().await;
+        assert!(matches!(
+            coordinator
+                .finish(&mut f.store, completion, later)
+                .unwrap()
+                .status(),
+            DeliveryStatus::Delivered
+        ));
+        mock.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn discarding_a_removed_jobs_receipt_allows_its_state_to_be_pruned() {
+    let mut server = Server::new_async().await;
+    let mut f = Fixture::new();
+    let mock = server
+        .mock("POST", "/add_appointment")
+        .with_status(200)
+        .with_body(f.body(&f.job))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut coordinator = f.coordinator(&server.url());
+    let now = Instant::now();
+    let completion = f.attempt(&mut coordinator, now).send().await;
+    Connection::open(f.dir.path().join("client.sqlite"))
+        .unwrap()
+        .execute("DELETE FROM pending_appointments", [])
+        .unwrap();
+    assert!(matches!(
+        coordinator
+            .finish(&mut f.store, completion, now)
+            .unwrap()
+            .status(),
+        DeliveryStatus::StorageFailure {
+            error: StorageError::InvalidPendingAppointment,
+            next_attempt_at: None
+        }
+    ));
+    assert_eq!(coordinator.unsaved_receipts().count(), 1);
+    assert!(coordinator.discard_unsaved_receipt(f.job.channel_id(), f.job.commitment_txid()));
+    let (_, attempts, events) = coordinator.poll(&mut f.store, now).unwrap().into_parts();
+    assert!(attempts.is_empty());
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0].status(), DeliveryStatus::Removed));
+    let (_, attempts, events) = coordinator.poll(&mut f.store, now).unwrap().into_parts();
+    assert!(attempts.is_empty());
+    assert!(events.is_empty());
+    assert_eq!(coordinator.unsaved_receipts().count(), 0);
+    assert!(!coordinator.retry_job(f.job.channel_id(), f.job.commitment_txid(), now));
+    assert_eq!(
+        f.store.load_or_create_identity().unwrap().user_id(),
+        f.job.user_id()
+    );
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn discard_without_an_unsaved_receipt_preserves_in_flight_and_retry_state() {
+    for status in [401, 503] {
+        let mut server = Server::new_async().await;
+        let mut f = Fixture::new();
+        let mock = server
+            .mock("POST", "/add_appointment")
+            .with_status(status)
+            .expect(1)
+            .create_async()
+            .await;
+        let mut coordinator = f.coordinator(&server.url());
+        let now = Instant::now();
+        assert!(!coordinator.discard_unsaved_receipt(f.job.channel_id(), f.job.commitment_txid()));
+        let attempt = f.attempt(&mut coordinator, now);
+        assert!(!coordinator.discard_unsaved_receipt(f.job.channel_id(), f.job.commitment_txid()));
+        coordinator
+            .finish(&mut f.store, attempt.send().await, now)
+            .unwrap();
+        let deadline = coordinator.next_retry_at();
+        assert!(!coordinator.discard_unsaved_receipt(f.job.channel_id(), f.job.commitment_txid()));
+        assert_eq!(coordinator.next_retry_at(), deadline);
+        assert_eq!(
+            coordinator
+                .poll(&mut f.store, now + Duration::from_secs(1))
+                .unwrap()
+                .attempts()
+                .len(),
+            usize::from(status == 503)
+        );
+        mock.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn discarding_one_receipt_keeps_another_jobs_save_retry() {
+    let mut server = Server::new_async().await;
+    let mut f = Fixture::new();
+    let other = f.add_job(42);
+    let mut mocks = Vec::new();
+    for job in [&f.job, &other] {
+        mocks.push(
+            server
+                .mock("POST", "/add_appointment")
+                .match_body(Matcher::PartialJson(
+                    serde_json::json!({"signature":job.signature()}),
+                ))
+                .with_status(200)
+                .with_body(f.body(job))
+                .expect(1)
+                .create_async()
+                .await,
+        );
+    }
+    let db = Connection::open(f.dir.path().join("client.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON appointment_receipts BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+    let mut coordinator = f.coordinator(&server.url());
+    let now = Instant::now();
+    let (_, attempts, _) = coordinator.poll(&mut f.store, now).unwrap().into_parts();
+    assert_eq!(attempts.len(), 2);
+    for attempt in attempts {
+        coordinator
+            .finish(&mut f.store, attempt.send().await, now)
+            .unwrap();
+    }
+    assert_eq!(coordinator.unsaved_receipts().count(), 2);
+    assert!(coordinator.discard_unsaved_receipt(f.job.channel_id(), f.job.commitment_txid()));
+    assert_eq!(coordinator.unsaved_receipts().count(), 1);
+    assert_eq!(coordinator.unsaved_receipts().next().unwrap().job(), &other);
+    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    let (_, attempts, events) = coordinator
+        .poll(&mut f.store, now + Duration::from_secs(1))
+        .unwrap()
+        .into_parts();
+    assert!(attempts.is_empty());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].commitment_txid(), other.commitment_txid());
+    assert!(matches!(events[0].status(), DeliveryStatus::Delivered));
+    assert!(f
+        .store
+        .appointment_receipt(f.tower_id, f.job.channel_id(), f.job.commitment_txid())
+        .unwrap()
+        .is_none());
+    assert!(f
+        .store
+        .appointment_receipt(f.tower_id, other.channel_id(), other.commitment_txid())
+        .unwrap()
+        .is_some());
+    for mock in mocks {
+        mock.assert_async().await;
+    }
+}

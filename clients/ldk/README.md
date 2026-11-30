@@ -83,6 +83,28 @@ required tower still needs a matching receipt when replaying completed delivery.
 The fee rate is fixed for each worker; an already prepared commitment keeps its
 original payload even if a later worker uses a different fee rate.
 
+### Discarding an unsaved receipt
+
+If an unsaved receipt is no longer useful, for example because its source job was
+removed, explicitly call
+`worker.discard_unsaved_receipt(tower_id, channel_id, commitment_txid)`. It returns
+`true` only when that tower/job had a retained receipt; repeated calls return
+`false`. The lower-level coordinator exposes the same operation without a tower ID.
+Clone or archive a receipt through `unsaved_receipts()` first if it may still be
+needed. An archived copy can still be saved explicitly after storage is repaired.
+
+Discarding performs no storage or network I/O. It cancels the target's save retries
+and leaves a still-pending job manually stopped, preserving its payload, identity,
+and saved evidence. It never reports delivery or queues an LDK acknowledgment.
+Other towers, jobs, and in-flight requests are unaffected. Use `retry_job` to
+explicitly rearm network delivery of the same saved payload; ordinary polling does
+not resend it after disposal. If the job was removed, the next successful poll
+prunes the stopped state and emits a `DeliveryStatus::Removed` event.
+
+The stop is in memory, like existing coordinator stops. A restart can rediscover
+and resend a pending job whose receipt was never saved. Discarding is therefore
+not a durable cancellation or a way to retire a tower.
+
 ## Registration and subscription operations
 
 `TowerClient::register(&mut store)` explicitly registers or renews the persisted

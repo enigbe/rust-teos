@@ -353,11 +353,31 @@ impl LdkWatchtowerWorker {
             .is_some_and(|coordinator| coordinator.retry_job(channel_id, commitment_txid, now))
     }
     /// Verified receipts retained by coordinators after save failures, including
-    /// manual stops. Inspect/archive them without taking ownership or resending.
+    /// manual stops. Inspect or clone them for archival without resending. Use
+    /// [`Self::discard_unsaved_receipt`] to explicitly release a retained copy.
     pub fn unsaved_receipts(&self) -> impl Iterator<Item = &VerifiedAppointmentReceipt> {
         self.towers
             .values()
             .flat_map(|coordinator| coordinator.unsaved_receipts())
+    }
+    /// Discards one tower's unsaved receipt and cancels its save retries.
+    ///
+    /// Clone or archive the receipt through [`Self::unsaved_receipts`] first if
+    /// needed. The saved job and evidence are unchanged; this neither reports
+    /// delivery nor queues an acknowledgment. The tower/job remains manually
+    /// stopped while its pending job remains, until [`Self::retry_job`] or a
+    /// worker restart. Other towers and jobs are unaffected. Returns `false`
+    /// if no such receipt is retained. See
+    /// [`DeliveryCoordinator::discard_unsaved_receipt`] for pruning semantics.
+    pub fn discard_unsaved_receipt(
+        &mut self,
+        tower_id: TowerId,
+        channel_id: ChannelId,
+        commitment_txid: Txid,
+    ) -> bool {
+        self.towers.get_mut(&tower_id).is_some_and(|coordinator| {
+            coordinator.discard_unsaved_receipt(channel_id, commitment_txid)
+        })
     }
     /// Whether a new snapshot or failed preparation still needs processing. A
     /// repeated storage failure needs caller backoff, not an immediate busy loop.

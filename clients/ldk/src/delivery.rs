@@ -543,12 +543,41 @@ impl DeliveryCoordinator {
         }
     }
     /// Returns verified receipts retained after save failures, including during
-    /// cooldown or manual stops. They remain in memory until saved or dropped.
+    /// cooldown or manual stops. They remain in memory until saved, explicitly
+    /// discarded with [`Self::discard_unsaved_receipt`], or the coordinator is dropped.
     pub fn unsaved_receipts(&self) -> impl Iterator<Item = &VerifiedAppointmentReceipt> {
         self.states.values().filter_map(|state| match state {
             State::Saving { delivery, .. } => Some(delivery.as_ref()),
             _ => None,
         })
+    }
+
+    /// Discards the verified receipt retained for this job after a save failure.
+    ///
+    /// Returns `true` only when an unsaved receipt was held. Clone or archive it
+    /// through [`Self::unsaved_receipts`] first if it may still be needed. This
+    /// performs no storage or network I/O, never reports delivery, and leaves the
+    /// saved job and existing evidence untouched.
+    ///
+    /// Cancels save retries and leaves the job manually stopped. Polling will not
+    /// resend it unless [`Self::retry_job`] is called explicitly. Other jobs and
+    /// in-flight requests are unaffected. If the source job is gone, the next
+    /// successful poll prunes this stopped state.
+    ///
+    /// The stop is in memory. Restarting the coordinator can rediscover the job
+    /// and resend its unchanged payload if no receipt has been persisted.
+    pub fn discard_unsaved_receipt(
+        &mut self,
+        channel_id: ChannelId,
+        commitment_txid: Txid,
+    ) -> bool {
+        match self.states.get_mut(&(channel_id, commitment_txid)) {
+            Some(state @ State::Saving { .. }) => {
+                *state = State::Stopped;
+                true
+            }
+            _ => false,
+        }
     }
 }
 fn retryable(error: &SubmissionError) -> bool {
