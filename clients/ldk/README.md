@@ -206,6 +206,32 @@ embedding example. Do not keep older client processes running against a database
 being upgraded by a newer client. The version-1 baseline preserves the existing
 appointment and claim fingerprint formats.
 
+## Invalid appointment receipts
+
+`SubmissionError::InvalidSignature(evidence)` carries owned `InvalidReceiptEvidence`
+instead of discarding the rejected receipt. It exposes the expected tower ID,
+the exact submitted job, the received start block and signature paired with the
+job's client signature, and the public key recovered for that expected receipt
+message when recovery succeeds. `None` means signature decoding or recovery failed.
+
+A recovered key is diagnostic, not sender attribution: a signature over a different
+message can recover to a different key too. This evidence does not establish that
+the configured tower misbehaved, and it is not a verified delivery receipt.
+
+Direct callers can retain or clone the evidence from the submission error.
+The coordinator returns it through `DeliveryStatus::Stopped`, and the worker
+forwards that event through `LdkAdapterEvent::Delivery`. Signature failures remain
+non-retryable; the pending job stays saved and every required tower still needs
+a valid receipt before acknowledgment. Invalid evidence never appears in
+`unsaved_receipts()`, which contains only verified receipts awaiting persistence.
+
+Evidence is not automatically stored. Archive it before dropping the error or
+event if it is needed later; later polls do not repeat the original evidence.
+Default debug output contains metadata, excluding the appointment payload and
+raw signatures. The embedding example logs that summary; applications can extend
+its event reporting to archive the full evidence. Persistent evidence storage and
+tower-status policy remain separate work.
+
 ## Historical receipts
 
 `ClientStore::appointment_receipt` verifies the tower's signature using the stored

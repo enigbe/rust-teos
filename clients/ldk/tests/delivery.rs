@@ -474,7 +474,7 @@ async fn classifies_connection_failures_proxy_errors_and_invalid_responses() {
             assert!(matches!(
                 event.status(),
                 DeliveryStatus::Stopped {
-                    error: SubmissionError::InvalidSignature
+                    error: SubmissionError::InvalidSignature(_)
                 }
             ));
         } else {
@@ -1167,6 +1167,83 @@ async fn discarding_one_receipt_keeps_another_jobs_save_retry() {
         .unwrap()
         .is_some());
     for mock in mocks {
+        mock.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn invalid_receipt_evidence_survives_stopped_delivery_without_resending_or_saving() {
+    for recoverable in [false, true] {
+        let mut server = Server::new_async().await;
+        let mut f = Fixture::new();
+        let (other_key, other_public) = cryptography::get_random_keypair();
+        let mut receipt = AppointmentReceipt::new(f.job.signature().into(), 100);
+        if recoverable {
+            receipt.sign(&other_key);
+        } else {
+            receipt = AppointmentReceipt::with_signature(
+                f.job.signature().into(),
+                100,
+                "bad signature".into(),
+            );
+        }
+        let response = AddAppointmentResponse {
+            locator: f.job.appointment().locator.to_vec(),
+            start_block: 100,
+            signature: receipt.signature().unwrap(),
+            available_slots: 99,
+            subscription_expiry: 1000,
+        };
+        let mock = server
+            .mock("POST", "/add_appointment")
+            .with_status(200)
+            .with_body(serde_json::to_string(&response).unwrap())
+            .expect(1)
+            .create_async()
+            .await;
+        let mut coordinator = f.coordinator(&server.url());
+        let now = Instant::now();
+        let completion = f.attempt(&mut coordinator, now).send().await;
+        let event = coordinator.finish(&mut f.store, completion, now).unwrap();
+        let evidence = match event.status() {
+            DeliveryStatus::Stopped {
+                error: SubmissionError::InvalidSignature(evidence),
+            } => evidence.as_ref().clone(),
+            other => panic!("Expected stopped delivery with evidence, got {other:?}"),
+        };
+        assert_eq!(evidence.expected_tower_id(), f.tower_id);
+        assert_eq!(evidence.job(), &f.job);
+        assert_eq!(evidence.receipt(), &receipt);
+        assert_eq!(
+            evidence.recovered_signer(),
+            recoverable.then_some(teos_common::UserId(other_public))
+        );
+        assert_eq!(coordinator.next_retry_at(), None);
+        assert_eq!(
+            coordinator.unsaved_receipts().count(),
+            0,
+            "invalid evidence must not be treated as a verified receipt"
+        );
+        let (_, attempts, events) = coordinator
+            .poll(&mut f.store, now + Duration::from_secs(100_000))
+            .unwrap()
+            .into_parts();
+        assert!(attempts.is_empty());
+        assert!(events.is_empty());
+        assert_eq!(
+            f.store
+                .pending_appointment(f.job.channel_id(), f.job.commitment_txid())
+                .unwrap(),
+            Some(f.job.clone())
+        );
+        assert!(f
+            .store
+            .appointment_receipt(f.tower_id, f.job.channel_id(), f.job.commitment_txid())
+            .unwrap()
+            .is_none());
+        drop(event);
+        drop(coordinator);
+        assert_eq!(evidence.job(), &f.job);
         mock.assert_async().await;
     }
 }

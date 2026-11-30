@@ -50,7 +50,7 @@ pub use ldk_adapter::{
 };
 pub use registration::{RegistrationError, TowerClient};
 pub use replay::ReofferBlockedReason;
-pub use submission::{SubmissionError, VerifiedAppointmentReceipt};
+pub use submission::{InvalidReceiptEvidence, SubmissionError, VerifiedAppointmentReceipt};
 pub use subscription::{SubscriptionError, SubscriptionInfo};
 
 /// Derives the TEOS appointment locator for a revoked counterparty commitment.

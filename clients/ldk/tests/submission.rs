@@ -132,23 +132,35 @@ async fn submits_the_exact_saved_payload_and_restores_the_verified_receipt() {
 }
 
 #[tokio::test]
-async fn rejects_wrong_tower_malformed_and_unbound_signatures() {
-    for kind in 0..3 {
+async fn retains_evidence_for_wrong_tower_malformed_and_unbound_signatures() {
+    for kind in 0..4 {
         let mut server = Server::new_async().await;
         let mut fixture = Fixture::new();
         let mut receipt = fixture.receipt(100);
+        let mut other_signer = None;
         match kind {
-            0 => receipt.sign(&cryptography::get_random_keypair().0),
+            0 => {
+                let (key, public) = cryptography::get_random_keypair();
+                receipt.sign(&key);
+                other_signer = Some(teos_common::UserId(public));
+            }
             1 => {
                 receipt = AppointmentReceipt::with_signature(
-                    fixture.job.signature().to_owned(),
+                    fixture.job.signature().into(),
                     100,
                     "bad signature".into(),
                 )
             }
-            _ => {
+            2 => {
                 receipt = AppointmentReceipt::new("another client signature".into(), 100);
                 receipt.sign(&fixture.tower_key);
+            }
+            _ => {
+                receipt = AppointmentReceipt::with_signature(
+                    fixture.job.signature().into(),
+                    101,
+                    receipt.signature().unwrap(),
+                )
             }
         }
         let mock = server
@@ -159,20 +171,85 @@ async fn rejects_wrong_tower_malformed_and_unbound_signatures() {
             .create_async()
             .await;
         let client = fixture.client(&server.url(), Duration::from_secs(5));
-        assert!(matches!(
-            client
-                .submit_appointment(
-                    &mut fixture.store,
-                    fixture.job.channel_id(),
-                    fixture.job.commitment_txid()
-                )
-                .await,
-            Err(SubmissionError::InvalidSignature)
-        ));
+        let before = std::fs::read(fixture.directory.path().join("client.sqlite")).unwrap();
+        let error = client
+            .submit_appointment(
+                &mut fixture.store,
+                fixture.job.channel_id(),
+                fixture.job.commitment_txid(),
+            )
+            .await
+            .unwrap_err();
+        let debug = format!("{error:?}");
+        let evidence = match error {
+            SubmissionError::InvalidSignature(evidence) => evidence,
+            other => panic!("Expected invalid-signature evidence, got {other:?}"),
+        };
+        assert_eq!(evidence.expected_tower_id(), fixture.tower_id);
+        assert_eq!(evidence.job(), &fixture.job);
+        assert_eq!(evidence.receipt().user_signature(), fixture.job.signature());
+        assert_eq!(evidence.receipt().signature(), receipt.signature());
+        assert_eq!(evidence.receipt().start_block(), receipt.start_block());
+        match kind {
+            0 => assert_eq!(evidence.recovered_signer(), other_signer),
+            1 => assert_eq!(evidence.recovered_signer(), None),
+            _ => {
+                // Recovery is for the expected message, not necessarily the
+                // message the actual signer used. Do not attribute the sender.
+                assert!(evidence.recovered_signer().is_some());
+                assert_ne!(evidence.recovered_signer(), Some(fixture.tower_id));
+            }
+        }
+        assert!(
+            !debug.contains(fixture.job.signature()),
+            "default diagnostics must not dump the job payload"
+        );
+        assert!(
+            !debug.contains(&receipt.signature().unwrap()),
+            "raw receipt data requires explicit inspection"
+        );
         assert!(fixture.saved().is_none());
         fixture.assert_pending();
+        assert_eq!(
+            std::fs::read(fixture.directory.path().join("client.sqlite")).unwrap(),
+            before
+        );
         mock.assert_async().await;
     }
+}
+
+#[tokio::test]
+async fn send_errors_own_evidence_after_client_store_and_source_job_are_dropped() {
+    let mut server = Server::new_async().await;
+    let fixture = Fixture::new();
+    let expected_job = fixture.job.clone();
+    let expected_tower = fixture.tower_id;
+    let receipt = AppointmentReceipt::with_signature(
+        fixture.job.signature().into(),
+        123,
+        "unrecoverable".into(),
+    );
+    let mock = server
+        .mock("POST", "/add_appointment")
+        .with_status(200)
+        .with_body(fixture.response(&receipt))
+        .expect(1)
+        .create_async()
+        .await;
+    let client = fixture.client(&server.url(), Duration::from_secs(5));
+    let evidence = match client.send_appointment(&fixture.job).await.unwrap_err() {
+        SubmissionError::InvalidSignature(evidence) => evidence,
+        other => panic!("Expected invalid-signature evidence, got {other:?}"),
+    };
+    let archived = evidence.as_ref().clone();
+    drop(evidence);
+    drop(client);
+    drop(fixture);
+    assert_eq!(archived.expected_tower_id(), expected_tower);
+    assert_eq!(archived.job(), &expected_job);
+    assert_eq!(archived.receipt(), &receipt);
+    assert_eq!(archived.recovered_signer(), None);
+    mock.assert_async().await;
 }
 
 #[tokio::test]

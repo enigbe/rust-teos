@@ -4,6 +4,7 @@ use lightning::bitcoin::Txid;
 use lightning::ln::types::ChannelId;
 use reqwest::StatusCode;
 use teos_common::{
+    cryptography,
     protos::{AddAppointmentRequest, AddAppointmentResponse},
     receipts::AppointmentReceipt,
     TowerId,
@@ -37,6 +38,58 @@ impl VerifiedAppointmentReceipt {
     /// Returns the verified receipt. Verification alone does not imply persistence.
     pub fn receipt(&self) -> &AppointmentReceipt {
         &self.receipt
+    }
+}
+
+/// Diagnostic evidence for an appointment receipt rejected by signature validation.
+///
+/// This is not a verified delivery or proof that the configured tower misbehaved.
+/// It owns the submitted job and the receipt reconstructed from the response, so
+/// callers can inspect or archive it after the request completes. It is carried
+/// by [`SubmissionError::InvalidSignature`] and is not automatically persisted.
+/// Debug output shows metadata only; inspect the job and receipt explicitly for
+/// the full payload and signatures.
+#[derive(Clone)]
+pub struct InvalidReceiptEvidence {
+    expected_tower_id: TowerId,
+    job: PendingAppointment,
+    receipt: AppointmentReceipt,
+    recovered_signer: Option<TowerId>,
+}
+
+impl InvalidReceiptEvidence {
+    /// The configured tower whose signature was required.
+    pub fn expected_tower_id(&self) -> TowerId {
+        self.expected_tower_id
+    }
+    /// The exact saved job submitted to the configured endpoint.
+    pub fn job(&self) -> &PendingAppointment {
+        &self.job
+    }
+    /// The received start block and signature, paired with the job's client signature.
+    /// The response does not supply the client signature; this receipt uses the
+    /// expected message for the submitted job, not a verified claim about what was signed.
+    pub fn receipt(&self) -> &AppointmentReceipt {
+        &self.receipt
+    }
+    /// The public key recovered for the expected receipt message, if recovery succeeded.
+    /// `None` means signature decoding or key recovery failed. `Some` is a key
+    /// different from the configured tower, but does not identify the sender:
+    /// a signature over a different message can also recover to another key.
+    pub fn recovered_signer(&self) -> Option<TowerId> {
+        self.recovered_signer
+    }
+}
+
+impl fmt::Debug for InvalidReceiptEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InvalidReceiptEvidence")
+            .field("expected_tower_id", &self.expected_tower_id)
+            .field("channel_id", &self.job.channel_id())
+            .field("commitment_txid", &self.job.commitment_txid())
+            .field("receipt_start_block", &self.receipt.start_block())
+            .field("recovered_signer", &self.recovered_signer)
+            .finish_non_exhaustive()
     }
 }
 
@@ -87,6 +140,8 @@ impl TowerClient {
     ///
     /// Uses the same response limits and validation as [`Self::submit_appointment`].
     /// No automatic retries, pending-job removal, or LDK acknowledgment occur.
+    /// Signature failures return owned [`InvalidReceiptEvidence`] in the error.
+    /// Retain or archive it before dropping the error if it is needed later.
     pub async fn send_appointment(
         &self,
         job: &PendingAppointment,
@@ -111,11 +166,19 @@ impl TowerClient {
             response.start_block,
             response.signature,
         );
-        if !receipt.verify(&self.config.tower_id()) {
-            // TODO: With tower status/misbehavior handling, retain the received
-            // receipt and context, distinguishing malformed signatures from
-            // valid signatures made by an unexpected key.
-            return Err(SubmissionError::InvalidSignature);
+        let recovered_signer = receipt
+            .signature()
+            .and_then(|signature| cryptography::recover_pk(&receipt.to_vec(), &signature).ok())
+            .map(TowerId);
+        if recovered_signer != Some(self.config.tower_id()) {
+            return Err(SubmissionError::InvalidSignature(Box::new(
+                InvalidReceiptEvidence {
+                    expected_tower_id: self.config.tower_id(),
+                    job: job.clone(),
+                    receipt,
+                    recovered_signer,
+                },
+            )));
         }
         Ok(VerifiedAppointmentReceipt {
             tower_id: self.config.tower_id(),
@@ -161,8 +224,9 @@ pub enum SubmissionError {
     },
     /// The response locator does not match the submitted appointment.
     UnexpectedLocator,
-    /// The receipt lacks a valid configured-tower signature over the submitted client signature.
-    InvalidSignature,
+    /// The receipt lacks a valid configured-tower signature over the expected message.
+    /// Carries owned diagnostic evidence, not a verified delivery or attribution proof.
+    InvalidSignature(Box<InvalidReceiptEvidence>),
     /// Loading the saved job or persisting the receipt failed.
     Storage(StorageError),
 }
@@ -224,7 +288,7 @@ impl fmt::Display for SubmissionError {
             Self::UnexpectedLocator => {
                 write!(f, "Tower response identifies a different appointment")
             }
-            Self::InvalidSignature => write!(f, "Tower appointment signature is invalid"),
+            Self::InvalidSignature(_) => write!(f, "Tower appointment signature is invalid"),
             Self::Storage(error) => write!(f, "{error}"),
         }
     }

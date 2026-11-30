@@ -2090,3 +2090,80 @@ async fn discarding_one_towers_unsaved_receipt_withholds_ack_until_evidence_is_s
     a.assert_async().await;
     b.assert_async().await;
 }
+
+#[tokio::test]
+async fn invalid_receipt_evidence_reaches_the_worker_without_weakening_required_towers() {
+    use ldk_watchtower_client::{DeliveryStatus, SubmissionError};
+    let mut first = Server::new_async().await;
+    let mut second = Server::new_async().await;
+    let mut f = Fixture::new(&[&first.url(), &second.url()]);
+    f.adapter.queue_justice_transactions(
+        CHANNEL,
+        Ok(vec![common::justice(vec![common::to_local(144, 0)])]),
+    );
+    let now = Instant::now();
+    let (attempts, _) = f.attempts(now);
+    assert_eq!(attempts.len(), 2);
+    let job = f.job();
+    let (wrong_key, wrong_public) = cryptography::get_random_keypair();
+    let mut receipt = AppointmentReceipt::new(job.signature().into(), 100);
+    receipt.sign(&wrong_key);
+    let mut wrong: AddAppointmentResponse = serde_json::from_str(&f.body(&job, 0)).unwrap();
+    wrong.signature = receipt.signature().unwrap();
+    let a = first
+        .mock("POST", "/add_appointment")
+        .with_status(200)
+        .with_body(serde_json::to_string(&wrong).unwrap())
+        .expect(1)
+        .create_async()
+        .await;
+    let b = second
+        .mock("POST", "/add_appointment")
+        .with_status(200)
+        .with_body(f.body(&job, 1))
+        .expect(1)
+        .create_async()
+        .await;
+    let mut evidence = Vec::new();
+    for attempt in attempts {
+        for event in f.worker.finish(attempt.send().await, now).unwrap() {
+            if let LdkAdapterEvent::Delivery { tower_id, event } = event {
+                if let DeliveryStatus::Stopped {
+                    error: SubmissionError::InvalidSignature(invalid),
+                } = event.status()
+                {
+                    assert_eq!(tower_id, f.towers[0].0);
+                    evidence.push(invalid.as_ref().clone());
+                }
+            }
+        }
+    }
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0].expected_tower_id(), f.towers[0].0);
+    assert_eq!(
+        evidence[0].recovered_signer(),
+        Some(teos_common::UserId(wrong_public))
+    );
+    assert_eq!(evidence[0].receipt(), &receipt);
+    assert_eq!(evidence[0].job(), &job);
+    assert!(completed(&f.adapter).is_empty());
+    assert_eq!(f.worker.unsaved_receipts().count(), 0);
+    assert_eq!(f.worker.next_retry_at(), None);
+    assert!(f
+        .worker
+        .store()
+        .appointment_receipt(f.towers[0].0, CHANNEL, job.commitment_txid())
+        .unwrap()
+        .is_none());
+    assert!(f
+        .worker
+        .store()
+        .appointment_receipt(f.towers[1].0, CHANNEL, job.commitment_txid())
+        .unwrap()
+        .is_some());
+    assert!(f.attempts(now + Duration::from_secs(100_000)).0.is_empty());
+    assert!(completed(&f.adapter).is_empty());
+    assert_eq!(f.job(), job);
+    a.assert_async().await;
+    b.assert_async().await;
+}
